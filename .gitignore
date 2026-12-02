@@ -1,0 +1,13 @@
+.venv/
+.runtime/
+.uv-cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.spec
+.pytest_cache/
+.env
+browser-profile/
+*.sqlite3*
