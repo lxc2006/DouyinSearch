@@ -17,6 +17,7 @@ from douyinsearch.source import (
     SORT_LABELS,
     AccessStopped,
     BrowserSearch,
+    Checkpoint,
     SourceError,
     browser_session,
     duration_labels,
@@ -31,9 +32,10 @@ class Control:
     def __init__(self) -> None:
         self.cancelled = Event()
         self.paused = Event()
+        self.verifying = Event()
 
     async def checkpoint(self) -> None:
-        while self.paused.is_set() and not self.cancelled.is_set():
+        while (self.paused.is_set() or self.verifying.is_set()) and not self.cancelled.is_set():
             await asyncio.sleep(0.15)
         if self.cancelled.is_set():
             raise asyncio.CancelledError
@@ -71,6 +73,7 @@ class Snapshot:
     durations: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
     reason: str = ""
+    awaiting_verification: bool = False
 
 
 class Run:
@@ -86,6 +89,7 @@ class Run:
         self.durations: set[str] = set()
         self.notices: list[str] = []
         self.reason = ""
+        self.verification_pages = 0
 
     def snapshot(self) -> Snapshot:
         return Snapshot(
@@ -100,6 +104,7 @@ class Run:
             durations=tuple(sorted(self.durations)),
             notices=tuple(self.notices),
             reason=self.reason,
+            awaiting_verification=self.verification_pages > 0,
         )
 
     def finish(self, reason: str) -> None:
@@ -107,9 +112,9 @@ class Run:
             self.reason = reason
 
 
-async def retry(operation, options: CollectionOptions, control: Control):
+async def retry(operation, options: CollectionOptions, checkpoint: Checkpoint):
     for attempt in range(options.retries + 1):
-        await control.checkpoint()
+        await checkpoint()
         try:
             return await operation()
         except (Error, SourceError) as error:
@@ -134,6 +139,31 @@ async def collect(
     times = platform_time_labels(request.filters, request.reference)
     durations = duration_labels(request.filters.min_seconds, request.filters.max_seconds)
     queries = iter(request.queries)
+    loop = asyncio.get_running_loop()
+    task_timeout = asyncio.timeout(options.task_seconds)
+    seconds_remaining = float(options.task_seconds)
+
+    async def checkpoint() -> None:
+        await control.checkpoint()
+        if run.reason:
+            raise asyncio.CancelledError
+
+    def verification_changed(waiting: bool) -> None:
+        nonlocal seconds_remaining
+        if waiting:
+            run.verification_pages += 1
+            if run.verification_pages == 1:
+                if (deadline := task_timeout.when()) is not None and not task_timeout.expired():
+                    seconds_remaining = max(0, deadline - loop.time())
+                    task_timeout.reschedule(None)
+                control.verifying.set()
+        else:
+            run.verification_pages -= 1
+            if run.verification_pages == 0:
+                control.verifying.clear()
+                if not task_timeout.expired():
+                    task_timeout.reschedule(loop.time() + seconds_remaining)
+        on_update(run.snapshot())
 
     async def use_browser() -> None:
         async with browser_session(profile, options.network_seconds) as context:
@@ -141,8 +171,8 @@ async def collect(
                 for keyword in queries:
                     if run.reason:
                         break
-                    await control.checkpoint()
-                    source = BrowserSearch(context, options.network_seconds, control.checkpoint)
+                    await checkpoint()
+                    source = BrowserSearch(context, options.network_seconds, checkpoint, verification_changed)
                     try:
                         await search_keyword(source, keyword)
                     except AccessStopped as error:
@@ -167,7 +197,7 @@ async def collect(
             await source.wait_ready()
             await source.apply_filters(options.platform_sort, times, durations)
 
-        await retry(prepare, options, control)
+        await retry(prepare, options, checkpoint)
         run.sorts.update(source.sorts)
         run.times.update(source.times)
         run.durations.update(source.durations)
@@ -180,8 +210,8 @@ async def collect(
             if run.reason:
                 return
             first = page == 1
-            records = await retry(lambda: source.next_batch(seen, keyword, first), options, control)
-            await control.checkpoint()
+            records = await retry(lambda: source.next_batch(seen, keyword, first), options, checkpoint)
+            await checkpoint()
             if run.reason:
                 return
             raw = 0
@@ -221,7 +251,7 @@ async def collect(
             await asyncio.sleep(0.15)
 
     try:
-        async with asyncio.timeout(options.task_seconds):
+        async with task_timeout:
             collecting = asyncio.create_task(use_browser())
             stopping = asyncio.create_task(wait_for_stop())
             try:

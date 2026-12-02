@@ -11,7 +11,7 @@ from time import monotonic
 from PySide6.QtCore import QObject, QSize, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLayout, QMainWindow, QProgressBar,
-    QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 import yaml
 
@@ -24,6 +24,7 @@ from douyinsearch.theme import ComboBox, apply_theme, button, icon, label
 
 
 log = logging.getLogger(__name__)
+VERIFICATION_HINT = "请在 Edge 中手动完成抖音安全验证。关闭验证网页将结束本次任务。"
 
 
 class BrowserWorker(QObject):
@@ -214,10 +215,11 @@ class MainWindow(QMainWindow):
         empty_layout.addWidget(empty_icon, 0, Qt.AlignmentFlag.AlignHCenter)
         self.empty_title = label("等待搜索", "subheading")
         self.empty_hint = label("在左侧输入关键词或话题，开始搜索。", "muted")
+        self.empty_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.empty_hint.setWordWrap(True)
         self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
-        empty_layout.addWidget(self.empty_hint, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addWidget(self.empty_hint)
         empty_layout.addStretch(3)
         self.results.addWidget(self.empty)
 
@@ -371,12 +373,15 @@ class MainWindow(QMainWindow):
             if self.snapshot.videos:
                 self.empty_title.setText("没有符合条件的视频")
                 self.empty_hint.setText("调整本地筛选条件后，点击「重新筛选」。")
-            elif self.worker is not None and self.worker.request is not None:
-                self.empty_title.setText("正在等待搜索结果")
-                self.empty_hint.setText("收到候选视频后会显示在这里。")
             elif self.snapshot.reason:
                 self.empty_title.setText("暂未获得候选视频")
                 self.empty_hint.setText(self.snapshot.reason)
+            elif self.snapshot.awaiting_verification:
+                self.empty_title.setText("等待完成安全验证")
+                self.empty_hint.setText(VERIFICATION_HINT)
+            elif self.worker is not None and self.worker.request is not None:
+                self.empty_title.setText("正在等待搜索结果")
+                self.empty_hint.setText("收到候选视频后会显示在这里。")
             else:
                 self.empty_title.setText("等待搜索")
                 self.empty_hint.setText("输入关键词或话题，开始搜索。")
@@ -407,14 +412,16 @@ class MainWindow(QMainWindow):
     def update_buttons(self) -> None:
         busy = self.worker is not None
         searching = busy and self.worker.request is not None
+        verifying = searching and self.snapshot.awaiting_verification
         paused = searching and self.worker.control.paused.is_set()
         stopping = busy and self.worker.control.cancelled.is_set()
         self.task_status.setText(
-            "正在停止" if stopping else "已暂停" if paused else "搜索中" if searching else "登录中" if busy else "就绪"
+            "正在停止" if stopping else "等待验证" if verifying else "已暂停" if paused
+            else "搜索中" if searching else "登录中" if busy else "就绪"
         )
-        self.progress.setVisible(searching and not paused and not stopping)
+        self.progress.setVisible(searching and not verifying and not paused and not stopping)
         self.start_button.setEnabled(not busy)
-        self.pause_button.setEnabled(searching and not stopping)
+        self.pause_button.setEnabled(searching and not verifying and not stopping)
         self.pause_button.setText("继续" if paused else "暂停")
         self.pause_button.setIcon(icon("play" if paused else "pause"))
         self.cancel_button.setEnabled(searching and not stopping)
@@ -505,6 +512,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def receive_snapshot(self, snapshot: Snapshot) -> None:
+        was_verifying = self.snapshot.awaiting_verification
         self.snapshot = snapshot
         self.form.update_platform_sorts(snapshot.sorts)
         if snapshot.reason:
@@ -512,8 +520,13 @@ class MainWindow(QMainWindow):
             if snapshot.notices:
                 message = f"{message} · {snapshot.notices[-1]}"
             self.show_message(message)
+        elif snapshot.awaiting_verification:
+            self.show_message(VERIFICATION_HINT)
+        elif was_verifying:
+            self.show_message("正在继续搜索")
         elif snapshot.notices:
             self.show_message(snapshot.notices[-1])
+        self.update_buttons()
         self.render_results()
 
     @Slot(str)

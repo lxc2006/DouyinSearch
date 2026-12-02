@@ -138,6 +138,7 @@ def apply_theme(app) -> None:
     font = QFont()
     font.setFamilies([*families, "Microsoft YaHei UI"])
     font.setPointSize(10)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
     app.setFont(font)
     app.setStyleSheet(STYLES)
 

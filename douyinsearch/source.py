@@ -24,7 +24,8 @@ SORT_LABELS = {
 }
 TIME_LABELS = ("一天内", "最近一天", "24小时内", "一周内", "最近一周", "7天内", "半年内", "最近半年", "180天内")
 DURATION_LABELS = ("1分钟以内", "1分钟内", "0-1分钟", "1-5分钟", "1–5分钟", "5分钟以上")
-SECURITY_TEXT = re.compile(r"安全验证|滑块验证|请完成验证|访问受限|访问过于频繁|请求过于频繁|访问频繁|请求频繁|访问被拒绝")
+VERIFICATION_TEXT = re.compile(r"安全验证|滑块验证|请完成验证")
+ACCESS_DENIED_TEXT = re.compile(r"访问受限|访问过于频繁|请求过于频繁|访问频繁|请求频繁|访问被拒绝")
 LOGIN_TEXT = re.compile(r"登录后(?:查看|搜索|观看|继续|浏览|查看更多)|请先登录|登录后解锁")
 NO_RESULTS = re.compile(r"^(?:暂无搜索结果|未找到相关(?:视频|内容)|暂未找到相关(?:视频|内容)|没有找到相关(?:视频|内容))")
 END_TEXT = re.compile(r"^(?:没有更多(?:内容|视频|结果)?了|已加载全部(?:内容|视频|结果)|到底了)$")
@@ -276,11 +277,23 @@ def duration_labels(min_seconds: float | None, max_seconds: float | None) -> tup
     return ()
 
 
+def search_ready(data: dict) -> bool:
+    return bool(data["cards"]) or any(NO_RESULTS.search(text) for text in data["controls"])
+
+
 class BrowserSearch:
-    def __init__(self, context: BrowserContext, timeout: int, checkpoint: Checkpoint) -> None:
+    def __init__(
+        self,
+        context: BrowserContext,
+        timeout: int,
+        checkpoint: Checkpoint,
+        verification_changed: Callable[[bool], None],
+    ) -> None:
         self.context = context
         self.timeout = timeout
         self.checkpoint = checkpoint
+        self.verification_changed = verification_changed
+        self.verification_seconds = 0.0
         self.page: Page | None = None
         self.blocked = ""
         self.sorts: tuple[str, ...] = ("综合排序",)
@@ -317,32 +330,69 @@ class BrowserSearch:
             await self.page.close()
 
     async def state(self) -> dict:
+        await self.checkpoint()
+        data = await self.read_state()
+        if data["challenge"]:
+            data = await self.wait_for_verification()
+            await self.checkpoint()
+        return data
+
+    async def read_state(self) -> dict:
         if self.blocked:
             raise AccessStopped(self.blocked)
         url = urlsplit(self.page.url)
         if re.search(r"/(?:captcha|verify)(?:/|$)", url.path):
-            raise AccessStopped("抖音要求安全验证。采集已停止。")
+            return {"cards": [], "dialogs": [], "controls": [], "challenge": True}
         if re.search(r"/(?:passport|login)(?:/|$)", url.path):
             raise AccessStopped("抖音要求登录。请使用「登录抖音」，完成后再搜索。")
         data = await self.page.evaluate(PAGE_SAMPLE, CARD_SELECTOR)
         messages = (*data["dialogs"], *data["controls"])
-        if data["challenge"] or any(SECURITY_TEXT.search(text) for text in messages):
-            raise AccessStopped("抖音显示访问限制或安全验证。采集已停止。")
-        if any(LOGIN_TEXT.search(text) for text in data["dialogs"]) or (
+        if any(ACCESS_DENIED_TEXT.search(text) for text in messages):
+            raise AccessStopped("抖音显示访问限制。采集已停止。")
+        data["challenge"] = data["challenge"] or any(VERIFICATION_TEXT.search(text) for text in messages)
+        needs_login = any(LOGIN_TEXT.search(text) for text in data["dialogs"]) or (
             not data["cards"] and any(LOGIN_TEXT.search(text) for text in data["controls"])
-        ):
+        )
+        if needs_login and not data["challenge"]:
             raise AccessStopped("抖音要求登录。请使用「登录抖音」，完成后再搜索。")
         return data
 
+    async def wait_for_verification(self) -> dict:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        self.verification_changed(True)
+        try:
+            while not self.page.is_closed():
+                try:
+                    data = await self.read_state()
+                except Error as error:
+                    if self.page.is_closed():
+                        break
+                    if "Execution context was destroyed" not in str(error):
+                        raise
+                else:
+                    url = urlsplit(self.page.url)
+                    if (
+                        not data["challenge"]
+                        and url.hostname in ("douyin.com", "www.douyin.com")
+                        and (url.path == "/search" or url.path.startswith("/search/"))
+                        and search_ready(data)
+                    ):
+                        return data
+                await asyncio.sleep(0.3)
+            raise AccessStopped("验证失败。验证网页已关闭。")
+        finally:
+            self.verification_seconds += loop.time() - started
+            self.verification_changed(False)
+
     async def wait_ready(self) -> dict:
         loop = asyncio.get_running_loop()
-        until = loop.time() + self.timeout
+        until = loop.time() - self.verification_seconds + self.timeout
         while True:
-            await self.checkpoint()
             data = await self.state()
-            if data["cards"] or any(NO_RESULTS.search(text) for text in data["controls"]):
+            if search_ready(data):
                 return data
-            if loop.time() >= until:
+            if loop.time() - self.verification_seconds >= until:
                 raise SourceError("搜索页未显示可读取的视频卡片或明确的空结果。请检查登录状态与网页结构。")
             await asyncio.sleep(0.3)
 
@@ -362,8 +412,8 @@ class BrowserSearch:
         try:
             await filter_button.click(timeout=min(self.timeout * 1000, 2000))
         except TimeoutError:
+            await self.state()
             return
-        await self.checkpoint()
         await self.state()
         controls = {}
         for text in (*[item for labels in SORT_LABELS.values() for item in labels], *TIME_LABELS, *DURATION_LABELS):
@@ -403,9 +453,8 @@ class BrowserSearch:
             else:
                 await self.page.evaluate(SCROLL_RESULTS, CARD_SELECTOR)
         loop = asyncio.get_running_loop()
-        until = loop.time() + self.timeout
+        until = loop.time() - self.verification_seconds + self.timeout
         while True:
-            await self.checkpoint()
             data = await self.state()
             now = datetime.now(BEIJING)
             batch = []
@@ -418,7 +467,7 @@ class BrowserSearch:
                 return batch
             if any(NO_RESULTS.search(text) or END_TEXT.search(text) for text in data["controls"]):
                 return []
-            if loop.time() >= until:
+            if loop.time() - self.verification_seconds >= until:
                 if not first and data["cards"]:
                     return []
                 raise SourceError("已加载的搜索页没有可识别的视频链接，无法读取这一批结果。")
