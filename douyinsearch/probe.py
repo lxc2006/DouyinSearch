@@ -58,7 +58,7 @@ def render_report(snapshot: Snapshot, queries: tuple[str, ...], reference: datet
         "",
         f"- 时间精度：{'、'.join(f'{name} {count} 条' for name, count in time_precision.items()) or '无样本'}。",
         f"- 点赞近似值：{estimates} 条。" if snapshot.videos else "- 点赞精度：无样本。",
-        "- 预览字段指向抖音原作品页。实际播放需在桌面播放器中核查。",
+        "- 预览字段是浏览器取得的媒体地址。实际播放需在桌面播放器中核查。",
     ]
     if snapshot.notices:
         lines += ["", "## 读取问题", "", *(f"- {message}" for message in snapshot.notices)]

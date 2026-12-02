@@ -106,6 +106,12 @@ class Video:
     source_keywords: tuple[str, ...] = ()
 
     @property
+    def playback_url(self) -> str | None:
+        if self.preview_source == self.permalink:
+            return None
+        return http_url(self.preview_source)
+
+    @property
     def identity(self) -> str | None:
         link_id, link = video_link(self.permalink)
         if video_id := self.video_id or link_id:

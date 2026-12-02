@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 import math
@@ -10,7 +11,7 @@ import re
 from typing import Awaitable, Callable
 from urllib.parse import quote, unquote, urlsplit
 
-from playwright.async_api import BrowserContext, Error, Page, TimeoutError, async_playwright
+from playwright.async_api import BrowserContext, Error, Page, Response, TimeoutError, async_playwright
 
 from douyinsearch.models import BEIJING, TimePrecision, Video, http_url, terms, video_link
 
@@ -36,6 +37,9 @@ PAGE_SAMPLE = r"""
     const valid = node => !!node && node.getClientRects().length > 0 &&
         getComputedStyle(node).visibility === 'visible';
     const display = node => valid(node) ? (node.innerText || '').trim() : '';
+    const httpSource = sources => sources.find(
+        source => typeof source === 'string' && /^https?:\/\//i.test(source)
+    ) || null;
     const list = [...document.querySelectorAll(selector)].filter(node =>
         valid(node) && !node.closest('header, nav, footer, [role="navigation"]'));
     const candidate = node => {
@@ -86,7 +90,11 @@ PAGE_SAMPLE = r"""
             comment: read('[data-e2e="video-comment-count"], [aria-label^="评论"], [title^="评论"]'),
             share: read('[data-e2e="video-share-count"], [aria-label^="分享"], [title^="分享"]'),
             favorite: read('[data-e2e="video-collect-count"], [aria-label^="收藏"], [title^="收藏"]'),
-            cover: image?.currentSrc || image?.src || media?.poster || null,
+            cover: httpSource([image?.currentSrc, image?.src, media?.poster]),
+            preview: httpSource([
+                media?.currentSrc, media?.src,
+                ...[...(media?.querySelectorAll('source[src]') || [])].map(source => source.src),
+            ]),
             tags,
         });
     }
@@ -261,7 +269,7 @@ def read_video(row: dict, keyword: str, observed_at: datetime) -> Video | None:
         hashtags=terms("\n".join(tags)),
         cover_url=http_url(row.get("cover")),
         permalink=permalink,
-        preview_source=permalink,
+        preview_source=http_url(row.get("preview")),
         source_keywords=(keyword,),
         **metrics,
     )
@@ -279,6 +287,38 @@ def duration_labels(min_seconds: float | None, max_seconds: float | None) -> tup
 
 def search_ready(data: dict) -> bool:
     return bool(data["cards"]) or any(NO_RESULTS.search(text) for text in data["controls"])
+
+
+def media_address(value: object) -> str | None:
+    if isinstance(value, str):
+        return http_url(value)
+    if isinstance(value, dict):
+        candidates = value.get("url_list") or value.get("urlList")
+        if isinstance(candidates, list):
+            return next((url for item in candidates if isinstance(item, str) and (url := http_url(item))), None)
+    return None
+
+
+def search_media(payload: object) -> dict[str, tuple[str | None, str | None]]:
+    if not isinstance(payload, dict):
+        return {}
+    items = payload.get("data") or payload.get("aweme_list")
+    if not isinstance(items, list):
+        return {}
+    media = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        record = item.get("aweme_info") or item.get("awemeInfo") or item
+        if not isinstance(record, dict) or not isinstance(video := record.get("video"), dict):
+            continue
+        video_id = str(record.get("aweme_id") or record.get("awemeId") or "")
+        if video_id.isdecimal():
+            play = media_address(video.get("play_addr_h264")) or media_address(video.get("play_addr") or video.get("playAddr"))
+            cover = media_address(video.get("cover")) or media_address(video.get("origin_cover"))
+            if play or cover:
+                media[video_id] = (play, cover)
+    return media
 
 
 class BrowserSearch:
@@ -300,9 +340,12 @@ class BrowserSearch:
         self.times: tuple[str, ...] = ()
         self.durations: tuple[str, ...] = ()
         self.applied: tuple[str, ...] = ()
+        self.search_responses: list[Response] = []
+        self.media_by_id: dict[str, tuple[str | None, str | None]] = {}
 
-    def watch_response(self, response) -> None:
-        if urlsplit(response.url).hostname not in ("douyin.com", "www.douyin.com"):
+    def watch_response(self, response: Response) -> None:
+        url = urlsplit(response.url)
+        if url.hostname not in ("douyin.com", "www.douyin.com"):
             return
         if response.status == 429:
             self.blocked = "抖音返回限频（HTTP 429）。采集已停止。"
@@ -310,6 +353,22 @@ class BrowserSearch:
             self.blocked = "抖音要求登录（HTTP 401）。请使用「登录抖音」，完成后再搜索。"
         elif response.status in (403, 451) and response.request.resource_type in ("document", "fetch", "xhr"):
             self.blocked = f"抖音拒绝访问（HTTP {response.status}）。采集已停止。"
+        elif (
+            response.status == 200
+            and response.request.resource_type in ("fetch", "xhr")
+            and "search" in url.path.casefold()
+            and "json" in response.headers.get("content-type", "")
+        ):
+            self.search_responses.append(response)
+
+    async def read_search_media(self) -> None:
+        # These responses were delivered by the normal browser search. Match media by visible video ID.
+        responses, self.search_responses = self.search_responses, []
+        for response in responses:
+            try:
+                self.media_by_id.update(search_media(await response.json()))
+            except (Error, ValueError):
+                continue
 
     async def open(self, keyword: str) -> None:
         if self.page is None:
@@ -456,11 +515,18 @@ class BrowserSearch:
         until = loop.time() - self.verification_seconds + self.timeout
         while True:
             data = await self.state()
+            if data["cards"]:
+                await self.read_search_media()
+                if self.blocked:
+                    raise AccessStopped(self.blocked)
+                await self.checkpoint()
             now = datetime.now(BEIJING)
             batch = []
             for row in data["cards"]:
                 video = read_video(row, keyword, now)
                 if video and video.identity and video.identity not in seen:
+                    play, cover = self.media_by_id.get(video.video_id, (None, None))
+                    video = replace(video, preview_source=video.playback_url or play, cover_url=video.cover_url or cover)
                     batch.append(video)
                     seen.add(video.identity)
             if batch:

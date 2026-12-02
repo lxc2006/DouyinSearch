@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from time import monotonic
 
-from PySide6.QtCore import QObject, QSize, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QSize, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLayout, QMainWindow, QProgressBar,
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 import yaml
 
 from douyinsearch.form import SearchForm
-from douyinsearch.media import Covers, Player, VideoCard
+from douyinsearch.media import MIN_CARD_WIDTH, Covers, Player, VideoCard
 from douyinsearch.models import BEIJING, CollectionOptions, Filters, SortOrder, Video, select_videos
 from douyinsearch.search import Control, SearchRequest, Snapshot, collect, login
 from douyinsearch.storage import AppStorage, data_directory
@@ -74,6 +74,7 @@ class MainWindow(QMainWindow):
         self.page_size = CollectionOptions().page_size
         self.valid_limit: int | None = None
         self.shown: tuple[tuple[Video, bool], ...] = ()
+        self.cards: list[VideoCard] = []
         self.thread: QThread | None = None
         self.worker: BrowserWorker | None = None
         self.player: Player | None = None
@@ -232,14 +233,16 @@ class MainWindow(QMainWindow):
         list_layout.setContentsMargins(0, 0, 5, 2)
         list_layout.setSpacing(0)
         self.grid = QGridLayout()
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.grid.setHorizontalSpacing(10)
         self.grid.setVerticalSpacing(10)
-        for col in range(4):
-            self.grid.setColumnStretch(col, 1)
         list_layout.addLayout(self.grid)
         list_layout.addStretch()
         self.scroll.setWidget(content)
+        self.card_reflow = QTimer(self)
+        self.card_reflow.setSingleShot(True)
+        self.card_reflow.timeout.connect(self.arrange_cards)
+        self.scroll.viewport().installEventFilter(self)
         self.results.addWidget(self.scroll)
         stack.addWidget(self.results, 1)
         pages = QHBoxLayout()
@@ -355,20 +358,23 @@ class MainWindow(QMainWindow):
         self.next_button.setEnabled(self.page + 1 < self.page_count)
         first = self.page * self.page_size
         visible = tuple((video, video.identity in self.reviewed) for video in selected[first:first + self.page_size])
-        if self.shown != visible:
+        cards_changed = self.shown != visible
+        if cards_changed:
             self.shown = visible
             while self.grid.count():
                 item = self.grid.takeAt(0)
                 item.widget().hide()
                 item.widget().deleteLater()
-            for index, (video, checked) in enumerate(visible):
+            self.cards.clear()
+            for video, checked in visible:
                 card = VideoCard(video, checked, self.covers)
                 card.play.connect(self.preview)
                 card.review.connect(self.review)
-                row, col = divmod(index, 4)
-                self.grid.addWidget(card, row, col)
+                self.cards.append(card)
         if visible:
             self.results.setCurrentWidget(self.scroll)
+            if cards_changed:
+                self.arrange_cards()
         else:
             if self.snapshot.videos:
                 self.empty_title.setText("没有符合条件的视频")
@@ -387,6 +393,31 @@ class MainWindow(QMainWindow):
                 self.empty_hint.setText("输入关键词或话题，开始搜索。")
             self.results.setCurrentWidget(self.empty)
         self.update_statistics()
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Resize and watched is self.scroll.viewport():
+            if event.size().width() != event.oldSize().width():
+                self.card_reflow.start(0)
+        return super().eventFilter(watched, event)
+
+    def arrange_cards(self) -> None:
+        if not self.cards:
+            return
+        margins = self.scroll.widget().layout().contentsMargins()
+        available = (
+            self.scroll.maximumViewportSize().width()
+            - self.scroll.verticalScrollBar().sizeHint().width()
+            - margins.left() - margins.right()
+        )
+        gap = self.grid.horizontalSpacing()
+        columns = max(1, (available + gap) // (MIN_CARD_WIDTH + gap))
+        width = max(MIN_CARD_WIDTH, (available - gap * (columns - 1)) // columns)
+        while self.grid.count():
+            self.grid.takeAt(0)
+        for index, card in enumerate(self.cards):
+            card.fit_width(width)
+            row, col = divmod(index, columns)
+            self.grid.addWidget(card, row, col, Qt.AlignmentFlag.AlignTop)
 
     def change_page(self, direction: int) -> None:
         self.page = max(0, min(self.page + direction, self.page_count - 1))
