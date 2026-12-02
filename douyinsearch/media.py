@@ -10,7 +10,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from douyinsearch.models import BEIJING, TimePrecision, Video, duration_text, relative_time, tag_name
-from douyinsearch.theme import button, label
+from douyinsearch.theme import SURFACE, SURFACE_CONTAINER, button, label
 
 
 def open_original(video: Video) -> None:
@@ -172,7 +172,7 @@ class CoverView(QWidget):
         boundary = QPainterPath()
         boundary.addRoundedRect(QRectF(self.rect()), 13, 13)
         painter.setClipPath(boundary)
-        painter.fillRect(self.rect(), QColor("#151923"))
+        painter.fillRect(self.rect(), QColor(SURFACE_CONTAINER))
         if self.thumbnail.isNull():
             return
         fitting = self.thumbnail.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
@@ -260,7 +260,7 @@ class Player(QDialog):
         self.message = label("正在打开抖音作品页", "muted")
         layout.addWidget(self.message)
         self.web = QWebEngineView(self)
-        self.web.page().setBackgroundColor(QColor("#151923"))
+        self.web.page().setBackgroundColor(QColor(SURFACE))
         self.web.loadFinished.connect(self.loaded)
         self.web.renderProcessTerminated.connect(
             lambda *_: self.message.setText("播放器网页已关闭。可以打开抖音原页继续查看。")

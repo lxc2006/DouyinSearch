@@ -44,6 +44,6 @@ py -3.12 -m venv .venv
 
 ## 界面依据
 
-- 深色层级使用 Material 3 的 Surface、Surface Container 和 Primary 色彩角色，设置背景、参数面板、卡片和主按钮的视觉层级。[Material 3 色彩角色](https://m3.material.io/styles/color/the-color-system/)
+- 浅色界面使用 Material 3 的 Surface、Surface Container 和 Primary 色彩角色，区分背景、参数面板、卡片和主按钮的视觉层级。[Material 3 色彩角色](https://m3.material.io/styles/color/the-color-system/)
 - 控件采用圆角描边输入框、填充主按钮、色调次按钮及键盘焦点反馈。标题、正文和标签按 Material 3 字体层级设置，使用随附的 Roboto 与 Noto Sans SC。[Material 3 桌面组件](https://m3.material.io/foundations/desktop/components) · [Material 3 字体](https://m3.material.io/styles/typography/overview/) · [Roboto 字体许可证](douyinsearch/assets/Roboto-OFL.txt) · [Noto Sans SC 字体许可证](douyinsearch/assets/NotoSansSC-OFL.txt)
-- 顶栏与浅蓝强调色参考 Chrome 的 Material You 设计。可浏览的视频卡片采用 Chrome 网上应用店的标题层级、柔和卡片底色和清晰图标。[Chrome 桌面设计](https://blog.google/products-and-platforms/products/chrome/google-chrome-new-features-redesign-2023/) · [Chrome 网上应用店设计](https://blog.google/products-and-platforms/products/chrome/google-chrome-web-store-redesign/)
+- 顶栏与蓝色强调色参考 Chrome 的 Material You 设计。可浏览的视频卡片采用 Chrome 网上应用店的标题层级、柔和卡片底色和清晰图标。[Chrome 桌面设计](https://blog.google/products-and-platforms/products/chrome/google-chrome-new-features-redesign-2023/) · [Chrome 网上应用店设计](https://blog.google/products-and-platforms/products/chrome/google-chrome-web-store-redesign/)
